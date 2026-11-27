@@ -57,59 +57,83 @@ def _first_text(lines: list[str]) -> int:
     return next((i for i, line in enumerate(lines) if line.strip()), len(lines))
 
 
+def window(block: list[str], start: int, n: int) -> list[str]:
+    """`block[start : start + n]`.
+
+    Raises:
+        ValueError: if that window is not inside the block.
+    """
+    if start < 0 or start + n > len(block):
+        raise ValueError(
+            f"corpus block holds {len(block)} entries; cannot take {n} from index {start}"
+        )
+    return block[start : start + n]
+
+
 def align(block: list[str], table: list[str]) -> list[str]:
     """The corpus entries that fill `table`, anchored on their first entry holding text.
 
     A corpus block usually carries a couple of extra lines around the table's worth of
     entries, and both sides pad unused slots with blank lines - so the padding cannot be
     trusted as the anchor. The window starts wherever it puts the block's first text entry
-    on the table's first text slot.
-
-    Raises:
-        ValueError: if no window of `len(table)` entries inside the block starts at that
-            offset - the corpus and the table disagree on size or on where entries start.
+    on the table's first text slot. Where that is not the right anchor (a description table
+    whose padding says nothing about where its entries start), pass `anchors` to
+    `apply_mapping` to reuse the offset of the companion table instead.
     """
-    start = _first_text(block) - _first_text(table)
-    if start < 0 or start + len(table) > len(block):
-        raise ValueError(
-            f"corpus block has {len(block)} entries (first text at {_first_text(block)}), "
-            f"table has {len(table)} (first text at {_first_text(table)})"
-        )
-    return block[start : start + len(table)]
+    return window(block, _first_text(block) - _first_text(table), len(table))
 
 
 def apply_mapping(
     tree: str,
     mapping: dict[str, list[str]],
-    check: Callable[[str, str], str] | None = None,
+    check: Callable[[str, str, str], str] | None = None,
     write: bool = False,
+    anchors: dict[str, str] | None = None,
 ) -> list[Row]:
     """Write corpus-shaped replacements through a dump tree and report every change.
 
     `mapping` maps each dump file (path relative to `tree`) to the entries that should occupy
-    its slots.
-    `check(before, after)` returns a note for a replacement (empty string when it is fine); a
-    line is still applied when `check` complains, the note just records it - the report is where
-    a project decides what to fix. Size mismatches are reported per file, never applied.
+    its slots. `anchors` maps a file to another mapped file whose alignment offset is reused:
+    a table of descriptions can be padded so that its own first entry says nothing about where
+    the entries belong, while the table of names beside it still does.
+    `check(file, before, after)` returns a note for a replacement (empty string when it is
+    fine); a line is still applied when `check` complains, the note just records it - the report
+    is where a project decides what to fix. A note that starts with "!" vetoes the replacement:
+    the row is still reported, and the entry keeps what the tree already had.
+    a blank corpus entry never overwrites text: in this format blank means an unused slot, not
+    "erase this one".
 
     Returns rows of `(file, index, before, after, note)`; `index` is empty for the
-    size-mismatch rows.
+    alignment-failure rows.
     """
     rows: list[Row] = []
     for name, block in sorted(mapping.items()):
         path = os.path.join(tree, name)
         old = read_dump(path)
+        anchor = (anchors or {}).get(name)
         try:
-            new = align(block, old)
+            if anchor is None:
+                new = align(block, old)
+            else:
+                anchor_table = read_dump(os.path.join(tree, anchor))
+                start = _first_text(mapping[anchor]) - _first_text(anchor_table)
+                new = window(block, start, len(old))
         except ValueError as e:
             rows.append((name, "", "", "", str(e)))
             continue
-        for i, (before, after) in enumerate(zip(old, new)):
+        out = [
+            after if after.strip() or not before.strip() else before
+            for before, after in zip(old, new)
+        ]
+        for i, (before, after) in enumerate(zip(old, out)):
             if after == before:
                 continue
-            rows.append((name, i, before, after, check(before, after) if check else ""))
+            note = check(name, before, after) if check else ""
+            if note.startswith("!"):  # vetoed: keep the existing entry
+                out[i] = before
+            rows.append((name, i, before, after, note))
         if write:
-            write_dump(path, new)
+            write_dump(path, out)
     return rows
 
 
