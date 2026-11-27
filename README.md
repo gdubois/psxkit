@@ -6,6 +6,10 @@ their data as a Mode 2 Form 1 `.bin` (2352-byte sectors, EDC/ECC):
 - `psxkit.iso` - read an ISO9660 PSX disc image, unpack it to a directory, replace files and
   repack (slot extension, gap reuse, relocation past the last file, EDC/ECC repair). FF7-style
   `MINT`/`MOVIE_ID.BIN` absolute-LBA pinning is honored so pinned files are never moved.
+  `iso.diff_content(a, b)` compares two unpacked trees by decompressed content, since a tool
+  that rewrites every member it opens also rewrites members whose data it never edited. It
+  returns `(changed, churn_only)`: the `/`-separated paths whose bytes differ, where a
+  `churn_only` member decompresses identically and is safe to leave the original member alone.
 - `psxkit.codecs` - the two containers PS1 game data actually uses: a raw LZSS member, and
   `u32 size + u32 scratch + gzip member` (both the XFL=00/level-6 and XFL=02/level-9 on-disc
   forms, reproduced byte-for-byte).

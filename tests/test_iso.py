@@ -8,10 +8,11 @@ A.BIN has a 20-sector gap and DIR/C.BIN is the last file.
 import json
 import os
 import struct
+from pathlib import Path
 
 import pytest
 
-from psxkit import iso
+from psxkit import codecs, iso
 
 SEC = iso.SEC
 
@@ -192,3 +193,82 @@ def test_edc_repairs_damaged_sector_codes(tmp_path):
         f.write(bytes(4))  # zero this Form1 sector's EDC
     assert iso.edc(disc_bin) == (1, NSECTORS)
     assert iso.edc(disc_bin) == (0, NSECTORS)
+
+
+def _put(root: Path, rel: str, data: bytes) -> None:
+    """One file inside a synthetic unpacked tree."""
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+
+
+def _lzss_literals(payload: bytes) -> bytes:
+    """`payload` as an LZSS stream built only from literal tokens: decodes to
+    `payload`, and for compressible data is not what `lzss_compress` emits."""
+    out = bytearray()
+    for i in range(0, len(payload), 8):
+        chunk = payload[i : i + 8]
+        out.append((1 << len(chunk)) - 1)  # one flag bit per literal
+        out.extend(chunk)
+    return bytes(out)
+
+
+def test_diff_content_ignores_byte_identical_files(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    for root in (a, b):
+        _put(root, "A.BIN", _data(1, 200))
+    assert iso.diff_content(str(a), str(b)) == ([], [])
+
+
+def test_diff_content_reports_a_plain_change(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    _put(a, "A.BIN", b"FIELD TEXT OLD")
+    _put(b, "A.BIN", b"FIELD TEXT NEW")
+    assert iso.diff_content(str(a), str(b)) == (["A.BIN"], [])
+
+
+def test_diff_content_reports_gzip_re_encode_as_churn(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    payload = _data(3, 500)
+    _put(a, "BATTLE/BATINI.X", codecs.write_container(payload, 0, level=9))
+    _put(b, "BATTLE/BATINI.X", codecs.write_container(payload, 0, level=6))
+    assert iso.diff_content(str(a), str(b)) == ([], ["BATTLE/BATINI.X"])
+
+
+def test_diff_content_reports_lzss_re_encode_as_churn(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    payload = b"SHINRA" * 60
+    packed = bytes(codecs.lzss_compress(payload))
+    literals = _lzss_literals(payload)
+    assert packed != literals  # an identical fixture would prove nothing
+    _put(a, "WORLD/WMAP.BIN", struct.pack("<I", len(packed)) + packed)
+    _put(b, "WORLD/WMAP.BIN", struct.pack("<I", len(literals)) + literals)
+    # the other header shape: u32 decompressed size + u32 stream size + stream
+    _put(a, "MENU/MENU.BIN", struct.pack("<II", len(payload), len(packed)) + packed)
+    _put(b, "MENU/MENU.BIN", struct.pack("<II", len(payload), len(literals)) + literals)
+    assert iso.diff_content(str(a), str(b)) == (
+        [],
+        ["MENU/MENU.BIN", "WORLD/WMAP.BIN"],
+    )
+
+
+def test_diff_content_reports_nested_paths_with_slashes(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    _put(a, "INIT/KERNEL.BIN", codecs.write_container(_data(5, 300), 0, level=6))
+    _put(b, "INIT/KERNEL.BIN", codecs.write_container(_data(6, 300), 0, level=6))
+    assert iso.diff_content(str(a), str(b)) == (["INIT/KERNEL.BIN"], [])
+
+
+def test_diff_content_never_calls_a_dead_container_churn(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    head = struct.pack("<II", 4096, 0)  # container header over a dead member
+    _put(a, "BAD.BIN", head + b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x00nope")
+    _put(b, "BAD.BIN", head + b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x00other")
+    assert iso.diff_content(str(a), str(b)) == (["BAD.BIN"], [])
+
+
+def test_diff_content_ignores_files_only_one_tree_holds(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    _put(a, "ONLY_A.BIN", b"a")
+    _put(b, "ONLY_B.BIN", b"b")
+    assert iso.diff_content(str(a), str(b)) == ([], [])

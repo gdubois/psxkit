@@ -20,7 +20,10 @@ import os
 import re
 import shutil
 import struct
+import zlib
 from typing import BinaryIO
+
+from psxkit import codecs
 
 SEC = 2352
 DATA_OFF = 24
@@ -419,3 +422,82 @@ def edc(binpath: str) -> tuple[int, int]:
                 f.write(ref)
                 fixed += 1
     return fixed, total
+
+
+def _content(blob: bytes) -> bytes:
+    """`member_content` on bytes that are already in memory (see it for the
+    detection order and why a failed decompression is not an error)."""
+    if blob[8:10] == b"\x1f\x8b":
+        try:
+            return codecs.read_container(blob)[0]
+        except (ValueError, zlib.error):  # read_container lets zlib.error through
+            pass
+    for off in (4, 8):
+        if len(blob) <= off:
+            continue
+        declared = [struct.unpack_from("<I", blob, p)[0] for p in range(0, off, 4)]
+        if len(blob) - off in declared:
+            return bytes(codecs.lzss_decompress(blob[off:]))
+    return blob
+
+
+def member_content(path: str) -> bytes:
+    """The content a disc member holds, whatever container wraps it.
+
+    Detection order:
+    1. a gzip container `u32 size + u32 scratch + gzip member` (the member's
+       magic sits at offset 8);
+    2. an LZSS stream whose body starts at offset 4 or 8, accepted only when
+       one of the u32 fields in front of it declares the number of bytes after
+       the header - LZSS "decompresses" any bytes at all, so without that
+       check every raw file would look like a container;
+    3. the raw bytes.
+
+    A member that fails to decompress comes back as its raw bytes instead of
+    raising: comparing bytes is all that can honestly be done with it, and raw
+    bytes can never be mistaken for a re-encode of unchanged content.
+    """
+    with open(path, "rb") as f:
+        return _content(f.read())
+
+
+def _tree(dirpath: str) -> set[str]:
+    """Relative `/`-separated paths of every file under `dirpath`."""
+    out = set()
+    for root, _dirs, names in os.walk(dirpath):
+        for name in names:
+            rel = os.path.relpath(os.path.join(root, name), dirpath)
+            out.add(rel.replace(os.sep, "/"))
+    return out
+
+
+def diff_content(dir_a: str, dir_b: str) -> tuple[list[str], list[str]]:
+    """Compare two unpacked disc trees by content rather than by bytes.
+
+    A tool that rewrites every member it opens changes the bytes of members
+    whose data it never touched; a byte diff cannot tell those apart from real
+    edits, so an overlay built from it ships untested re-encodes into the disc.
+
+    Returns:
+        (changed, churn_only): sorted `/`-separated paths, relative to each
+        tree, of files both trees hold whose bytes differ. `churn_only` means
+        the decompressed content is identical, so it is safe to leave the
+        original member alone; `changed` decompresses to different content (or
+        is not a recognised container at all). Files present in only one tree
+        are not reported - the layout table drives adds and removals.
+    """
+    changed: list[str] = []
+    churn_only: list[str] = []
+    for rel in sorted(_tree(dir_a) & _tree(dir_b)):
+        parts = rel.split("/")
+        with open(os.path.join(dir_a, *parts), "rb") as fa:
+            a = fa.read()
+        with open(os.path.join(dir_b, *parts), "rb") as fb:
+            b = fb.read()
+        if a == b:
+            continue
+        if _content(a) == _content(b):
+            churn_only.append(rel)
+        else:
+            changed.append(rel)
+    return changed, churn_only

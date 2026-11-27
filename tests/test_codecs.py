@@ -45,6 +45,10 @@ def test_container_rejects_broken_bodies():
     blob[0] = 0x01  # declared size no longer matches the member
     with pytest.raises(ValueError, match=r"container declares 1537, member inflates"):
         codecs.read_container(bytes(blob))
+    blob = bytearray(codecs.write_container(DATA, 0, level=9))
+    blob[20] ^= 0xFF  # a valid header over a damaged deflate stream
+    with pytest.raises(ValueError, match="not a gzip container"):
+        codecs.read_container(bytes(blob))
 
 
 def test_lzss_round_trips_and_is_stable():

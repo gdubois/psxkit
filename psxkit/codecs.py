@@ -196,8 +196,8 @@ def gzip_member(data: bytes, level: int) -> bytes:
 
 
 def gunzip_member(member: bytes) -> bytes:
-    """The stored bytes of an on-disc gzip member (its CRC/size trailer is
-    checked by `gzip`, so a damaged member raises OSError)."""
+    """The stored bytes of an on-disc gzip member (its CRC/size trailer is checked
+    by `gzip`, so a bad header raises OSError and a damaged stream `zlib.error`)."""
     return gzip.decompress(member)
 
 
@@ -211,7 +211,8 @@ def read_container(blob: bytes) -> tuple[bytes, int]:
     size, scratch = struct.unpack_from("<II", blob)
     try:
         data = gunzip_member(blob[8:])
-    except OSError as e:  # gzip.BadGzipFile subclasses OSError
+    except (OSError, zlib.error) as e:  # BadGzipFile subclasses OSError; a
+        # damaged deflate stream raises zlib.error
         raise ValueError(f"not a gzip container: {e}") from e
     if size != len(data):
         raise ValueError(f"container declares {size}, member inflates to {len(data)}")
