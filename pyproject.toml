@@ -1,0 +1,22 @@
+[project]
+name = "psxkit"
+version = "0.1.0"
+description = "PS1 disc-image tools: ISO9660 unpack/repack with EDC/ECC, on-disc codecs, patch formats"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+
+[project.scripts]
+psxkit = "psxkit.__main__:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["psxkit*"]
+
+[tool.ruff]
+line-length = 88
+
+[tool.mypy]
+strict = false
