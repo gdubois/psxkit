@@ -78,22 +78,6 @@ def align(block: list[str], table: list[str]) -> list[str]:
     return block[start : start + len(table)]
 
 
-def find(tree: str, name: str) -> str:
-    """The one file called `name` anywhere under `tree`.
-
-    Raises:
-        ValueError: if no file or more than one file matches.
-    """
-    hits = [
-        os.path.join(root, f)
-        for root, _, files in os.walk(tree)
-        if (f := name) in files
-    ]
-    if len(hits) != 1:
-        raise ValueError(f"{name}: {len(hits)} matches under {tree}")
-    return hits[0]
-
-
 def apply_mapping(
     tree: str,
     mapping: dict[str, list[str]],
@@ -102,7 +86,8 @@ def apply_mapping(
 ) -> list[Row]:
     """Write corpus-shaped replacements through a dump tree and report every change.
 
-    `mapping` maps a dump file's basename to the entries that should occupy its slots.
+    `mapping` maps each dump file (path relative to `tree`) to the entries that should occupy
+    its slots.
     `check(before, after)` returns a note for a replacement (empty string when it is fine); a
     line is still applied when `check` complains, the note just records it - the report is where
     a project decides what to fix. Size mismatches are reported per file, never applied.
@@ -112,7 +97,7 @@ def apply_mapping(
     """
     rows: list[Row] = []
     for name, block in sorted(mapping.items()):
-        path = find(tree, name)
+        path = os.path.join(tree, name)
         old = read_dump(path)
         try:
             new = align(block, old)
