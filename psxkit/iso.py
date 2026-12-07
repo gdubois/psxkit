@@ -45,14 +45,16 @@ def read_extent(f: BinaryIO, lba: int, nbytes: int) -> bytes:
     """Contiguous bytes from interleaved MODE2 sectors (multi-sector data is
     NOT contiguous in the raw .bin). Returns short if EOF is hit before
     `nbytes`."""
-    out = b""
-    while len(out) < nbytes:
-        f.seek((lba + len(out) // 2048) * SEC + DATA_OFF)
-        chunk = f.read(min(2048, nbytes - len(out)))
-        if not chunk:
+    n = (nbytes + 2047) // 2048
+    f.seek(lba * SEC + DATA_OFF)
+    buf = f.read(n * SEC)
+    parts, off = [], 0
+    for i in range(n):
+        if off >= len(buf):
             break
-        out += chunk
-    return out
+        parts.append(buf[off : off + 2048])
+        off += SEC
+    return b"".join(parts)[:nbytes]
 
 
 def listing(path: str) -> list[tuple[str, int, int, int]]:
