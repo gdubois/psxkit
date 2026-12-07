@@ -7,6 +7,7 @@ A.BIN has a 20-sector gap and DIR/C.BIN is the last file.
 
 import json
 import os
+import shutil
 import struct
 from pathlib import Path
 
@@ -272,3 +273,49 @@ def test_diff_content_ignores_files_only_one_tree_holds(tmp_path):
     _put(a, "ONLY_A.BIN", b"a")
     _put(b, "ONLY_B.BIN", b"b")
     assert iso.diff_content(str(a), str(b)) == ([], [])
+
+
+def _yamada_image(path: str) -> str:
+    """Minimal image with INIT/YAMADA.BIN: pairs for itself and F.BIN."""
+    root = _record(19, 2048, b"INIT", is_dir=True) + _record(40, 30, b"F.BIN;1")
+    payloads = {
+        16: _pvd_payload(),
+        18: root,
+        19: _record(20, 16, b"YAMADA.BIN;1"),
+        20: struct.pack("<6I", 20, 16, 40, 30, 0, 0),
+        40: _data(2, 30),
+    }
+    with open(path, "wb") as f:
+        f.writelines(_sector(payloads.get(lba, b"")) for lba in range(44))
+    assert iso.edc(path) == (5, 44)
+    return path
+
+
+def test_yamada_sync_repoints_a_relocated_member(tmp_path):
+    base = _yamada_image(str(tmp_path / "base.bin"))
+    out = str(tmp_path / "out.bin")
+    shutil.copyfile(base, out)
+    with open(out, "r+b") as f:
+        recoff = iso.layout(out)["F.BIN"][3]
+        f.seek(recoff + 2)
+        f.write(struct.pack("<I", 42))
+        f.seek(recoff + 6)
+        f.write(struct.pack(">I", 42))
+        iso._fixup_span(f, recoff + 2, 8)
+        iso.write_file(f, 42, _data(2, 30))
+    assert iso.yamada_sync(out, base) == 1
+    with open(out, "rb") as f:
+        pairs = struct.unpack("<4I", bytes(iso.read_file(f, 20, 16)))
+    assert pairs == (20, 16, 42, 30)
+
+
+def test_pack_syncs_yamada_after_a_resize(tmp_path):
+    base = _yamada_image(str(tmp_path / "base.bin"))
+    overlay = tmp_path / "ov"
+    assert iso.unpack(base, str(overlay)) == 2
+    (overlay / "F.BIN").write_bytes(_data(7, 90))
+    out = str(tmp_path / "out.bin")
+    assert iso.pack(base, str(overlay), out) == 1
+    with open(out, "rb") as f:
+        pairs = struct.unpack("<4I", bytes(iso.read_file(f, 20, 16)))
+    assert pairs == (20, 16, 40, 90)

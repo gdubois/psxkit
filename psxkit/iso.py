@@ -340,11 +340,46 @@ def _pinned(srcdir: str) -> set[int]:
     return {struct.unpack_from("<I", mv, i)[0] for i in range(0, len(mv), 20)}
 
 
+def yamada_sync(outpath: str, base_binpath: str) -> int:
+    """Rewrite INIT/YAMADA.BIN's (lba, size) pairs so they track the directory.
+
+    FF7 resolves the files named there by absolute LBA at runtime and ignores
+    the ISO directory, so a pack that moves or resizes a member leaves the pair
+    stale and the engine keeps loading the old bytes (ffvii-shinra 2026-12-07:
+    a relocated BATTLE.X was never loaded because its pair still pointed at the
+    vacated slot). Pairs matching no base-directory member are left untouched.
+    """
+    rows = listing(base_binpath)
+    yams = [r for r in rows if r[0].upper() == "INIT/YAMADA.BIN"]
+    if not yams:
+        return 0
+    base = {(lba, size): path for path, lba, size, _ in rows if size}
+    moved = {path: (lba, size) for path, lba, size, _ in listing(outpath) if size}
+    yba, ysize = yams[0][1], yams[0][2]
+    with open(outpath, "r+b") as f:
+        data = read_file(f, yba, ysize)
+        if not data or len(data) % 8:
+            return 0
+        pairs = list(struct.unpack(f"<{len(data) // 4}I", data))
+        changed = 0
+        for k in range(0, len(pairs) - 1, 2):
+            cur = (pairs[k], pairs[k + 1])
+            path = base.get(cur)
+            new = moved.get(path) if path else None
+            if new and tuple(new) != cur:
+                pairs[k], pairs[k + 1] = new
+                changed += 1
+        if changed:
+            write_file(f, yba, struct.pack(f"<{len(pairs)}I", *pairs))
+    return changed
+
+
 def pack(binpath: str, srcdir: str, outpath: str, pin: bool = True) -> int:
     """Copy `binpath` to `outpath`, rewrite every file changed under `srcdir`
     into its own slot (extending into the gap before the next file) or into
     free space past the last file when that gap is too small, patching the dir
-    record's extent/size and the volume header to match; -> rewritten count.
+    record's extent/size, the volume header and INIT/YAMADA.BIN's (lba, size)
+    pairs to match; -> rewritten count.
     `pin=False` allows relocating files that `MINT/MOVIE_ID.BIN` pins to a
     fixed LBA, which the game would then read at the wrong address.
 
@@ -400,6 +435,7 @@ def pack(binpath: str, srcdir: str, outpath: str, pin: bool = True) -> int:
             f.seek(16 * SEC + DATA_OFF + 84)
             f.write(struct.pack(">I", maxend))
             _fixup_span(f, 16 * SEC + DATA_OFF + 80, 8)
+    yamada_sync(outpath, binpath)
     return changed
 
 
