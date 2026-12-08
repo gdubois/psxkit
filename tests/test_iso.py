@@ -156,23 +156,46 @@ def test_pack_extends_a_longer_file_into_its_gap(disc, tmp_path):
     assert iso.edc(packed) == (0, NSECTORS)
 
 
-def test_pack_relocates_a_file_with_no_gap_room(disc, tmp_path):
+def test_pack_tail_places_a_directory_resolved_member(disc, tmp_path):
     disc_bin, src = disc
-    data = _data(9, 25 * 2048)  # bigger than the gap: goes past the last file
+    data = _data(9, 25 * 2048)  # bigger than every run; no eviction yields one
     (src / "A.BIN").write_bytes(data)
     packed = str(tmp_path / "packed.bin")
+    # directory-resolved members load fine from the tail (v1.4.0 playtest),
+    # so an unplaceable growth grows the disc instead of failing the build
     assert iso.pack(disc_bin, str(src), packed) == 1
-    end = FREE_LBA + 25
     assert [e[:3] for e in iso.listing(packed) if e[0] == "A.BIN"] == [
         ("A.BIN", FREE_LBA, len(data))
     ]
-    assert os.path.getsize(packed) == end * SEC
     with open(packed, "rb") as f:
         assert iso.read_file(f, FREE_LBA, len(data)) == data
-        # the PVD volume size follows the grown image
-        assert struct.unpack_from("<I", iso.sector(f, 16), 80)[0] == end
-        assert struct.unpack_from(">I", iso.sector(f, 16), 84)[0] == end
+    assert iso.edc(packed) == (0, os.path.getsize(packed) // SEC)
 
+
+def test_pack_raises_for_a_yamada_member_that_cannot_be_placed(tmp_path):
+    base = _yamada_image(str(tmp_path / "base.bin"))
+    overlay = tmp_path / "ov"
+    assert iso.unpack(base, str(overlay)) == 2
+    (overlay / "F.BIN").write_bytes(_data(7, 25 * 2048))
+    # the tail is not an option for a member INIT/YAMADA.BIN resolves (QA v21),
+    # so an unplaceable growth must fail the build instead of shipping dead
+    with pytest.raises(ValueError, match="needs 25 contiguous sectors"):
+        iso.pack(base, str(overlay), str(tmp_path / "out.bin"))
+
+
+def test_pack_relocates_a_file_into_a_free_run_between_members(disc, tmp_path):
+    disc_bin, src = disc
+    data = _data(9, 5 * 2048)  # past C's 2-sector tail slot; first fit is the A-B run
+    (src / "DIR" / "C.BIN").write_bytes(data)
+    packed = str(tmp_path / "packed.bin")
+    assert iso.pack(disc_bin, str(src), packed) == 1
+    assert [e[:3] for e in iso.listing(packed) if e[0] == "DIR/C.BIN"] == [
+        ("DIR/C.BIN", A_LBA + 1, len(data))
+    ]
+    assert os.path.getsize(packed) == os.path.getsize(disc_bin)
+    with open(packed, "rb") as f:
+        assert iso.read_file(f, A_LBA + 1, len(data)) == data
+        assert iso.read_file(f, B_LBA, B_SIZE) == _data(2, B_SIZE)  # neighbour intact
 
 def test_pack_refuses_to_relocate_a_pinned_file(disc, tmp_path):
     disc_bin, src = disc
@@ -182,9 +205,171 @@ def test_pack_refuses_to_relocate_a_pinned_file(disc, tmp_path):
     packed = str(tmp_path / "packed.bin")
     with pytest.raises(ValueError, match="MOVIE_ID.BIN pins LBA 40; cannot relocate"):
         iso.pack(disc_bin, str(src), packed)
-    assert iso.pack(disc_bin, str(src), packed, pin=False) == 1
-    assert [e[1] for e in iso.listing(packed) if e[0] == "B.BIN"] == [FREE_LBA]
+    packed2 = str(tmp_path / "packed2.bin")
+    assert iso.pack(disc_bin, str(src), packed2, pin=False) == 1
+    assert [e[:3] for e in iso.listing(packed2) if e[0] == "B.BIN"] == [
+        ("B.BIN", FREE_LBA, 25 * 2048)
+    ]
 
+
+def test_write_file_stamps_a_header_on_headerless_space(tmp_path):
+    path = str(tmp_path / "blank.bin")
+    with open(path, "wb") as f:
+        f.write(bytes(8 * SEC))
+    with open(path, "r+b") as f:
+        iso.write_file(f, 4, b"payload")
+    with open(path, "rb") as f:
+        f.seek(4 * SEC)
+        sec = f.read(SEC)
+    assert sec[0:2] == b"\x00\xff"
+    m, rem = divmod(4 + 150, 4500)
+    s, fr = divmod(rem, 75)
+    bcd = lambda v: ((v // 10) << 4) | (v % 10)
+    assert sec[12:16] == bytes([0, bcd(m), bcd(s), bcd(fr)])
+    assert sec[24:24 + 7] == b"payload"
+
+
+def _evict_image(path: str) -> str:
+    """A disc whose file slot is occupied by a directory extent: A.BIN's
+    slot [20,31) holds the 10-sector DIRX extent, so growing A.BIN needs
+    the extent out of the way before anything else can use the run."""
+    root = (
+        _record(A_LBA, 2048, b"A.BIN;1")
+        + _record(21, 10 * 2048, b"DIRX", is_dir=True)
+        + _record(31, 3 * 2048, b"B.BIN;1")
+    )
+    a, b = _data(1, 2048), _data(2, 3 * 2048)
+    payloads = {
+        16: _pvd_payload(),
+        18: root,
+        20: a,
+        21: _record(34, 2048, b"C.BIN;1"),
+        31: b[0:2048],
+        32: b[2048:4096],
+        33: b[4096:],
+        34: _data(3, 2048),
+    }
+    with open(path, "wb") as f:
+        f.writelines(_sector(payloads.get(lba, b"")) for lba in range(45))
+    return path
+
+
+def test_pack_evicts_a_dir_extent_instead_of_writing_over_it(tmp_path):
+    disc_bin = _evict_image(str(tmp_path / "disc.bin"))
+    src = tmp_path / "out"
+    assert iso.unpack(disc_bin, str(src)) == 3
+    (src / "A.BIN").write_bytes(_data(9, 10 * 2048))
+    with open(disc_bin, "rb") as f:
+        extent = iso.read_file(f, 21, 10 * 2048)
+    packed = str(tmp_path / "packed.bin")
+    assert iso.pack(disc_bin, str(src), packed) == 1
+    files = sorted(e[:3] for e in iso.listing(packed) if not e[0].endswith("/"))
+    assert files == [
+        ("A.BIN", 20, 10 * 2048),
+        ("B.BIN", 31, 3 * 2048),
+        ("DIRX/C.BIN", 34, 2048),
+    ]
+    assert os.path.getsize(packed) == 46 * SEC
+    with open(packed, "rb") as f:
+        assert iso.read_file(f, 20, 10 * 2048) == _data(9, 10 * 2048)
+        # the extent left verbatim at the tail; its records still list
+        assert iso.read_file(f, 36, 10 * 2048) == extent
+
+
+def test_pack_reserves_the_space_a_relocated_member_takes(tmp_path):
+    # two relocations: the freed run fits the first but not the second, so
+    # the second must take what is left, not the stale run (QA 2026-12-08:
+    # two members shipped on one lba and the later write won)
+    disc_bin = _evict_image(str(tmp_path / "disc.bin"))
+    src = tmp_path / "out"
+    assert iso.unpack(disc_bin, str(src)) == 3
+    (src / "B.BIN").write_bytes(_data(9, 4 * 2048))
+    (src / "DIRX" / "C.BIN").write_bytes(_data(3, 5 * 2048))
+    packed = str(tmp_path / "packed.bin")
+    assert iso.pack(disc_bin, str(src), packed) == 2
+    files = sorted(e[:3] for e in iso.listing(packed) if not e[0].endswith("/"))
+    assert files == [
+        ("A.BIN", 20, 2048),
+        ("B.BIN", 21, 4 * 2048),
+        ("DIRX/C.BIN", 25, 5 * 2048),
+    ]
+    with open(packed, "rb") as f:
+        assert iso.read_file(f, 21, 4 * 2048) == _data(9, 4 * 2048)
+        assert iso.read_file(f, 25, 5 * 2048) == _data(3, 5 * 2048)
+    assert os.path.getsize(packed) == 46 * SEC
+
+
+def _packed_image(path: str) -> str:
+    """A disc with no free run at all: A.BIN [20,21), the 14-sector DIRX
+    extent [21,35), B.BIN [35,47), C.BIN [47,48)."""
+    root = (
+        _record(A_LBA, 2048, b"A.BIN;1")
+        + _record(21, 14 * 2048, b"DIRX", is_dir=True)
+        + _record(35, 12 * 2048, b"B.BIN;1")
+    )
+    b = _data(2, 12 * 2048)
+    payloads = {
+        16: _pvd_payload(),
+        18: root,
+        20: _data(1, 2048),
+        21: _record(47, 2048, b"C.BIN;1"),
+        47: _data(3, 2048),
+    }
+    payloads.update({35 + i: b[i * 2048 : (i + 1) * 2048] for i in range(12)})
+    with open(path, "wb") as f:
+        f.writelines(_sector(payloads.get(lba, b"")) for lba in range(48))
+    return path
+
+
+def test_pack_keeps_same_size_rewrites_off_the_free_runs(tmp_path):
+    # On a disc with no free run, a same-size rewrite must stay in its slot;
+    # only the growth may evict the dir extent, and it must still find the
+    # whole run (QA 2026-12-08: the rewrite entered the relocate path, ate 7
+    # of the run the 64-sector yamada member then needed, build raised).
+    disc_bin = _packed_image(str(tmp_path / "disc.bin"))
+    src = tmp_path / "out"
+    assert iso.unpack(disc_bin, str(src)) == 3
+    (src / "A.BIN").write_bytes(_data(9, 2048))
+    (src / "B.BIN").write_bytes(_data(9, 14 * 2048))
+    packed = str(tmp_path / "packed.bin")
+    assert iso.pack(disc_bin, str(src), packed) == 2
+    files = sorted(e[:3] for e in iso.listing(packed) if not e[0].endswith("/"))
+    assert files == [
+        ("A.BIN", 20, 2048),
+        ("B.BIN", 21, 14 * 2048),
+        ("DIRX/C.BIN", 47, 2048),
+    ]
+    assert os.path.getsize(packed) == 63 * SEC
+
+def test_pack_patches_the_walk_record_not_a_stale_duplicate(tmp_path):
+    # SAC images keep stale duplicate dir sectors off the PVD-rooted walk; the
+    # layout may record one of those. pack must patch the record listing walks.
+    disc_bin = _evict_image(str(tmp_path / "disc.bin"))
+    src = tmp_path / "out"
+    assert iso.unpack(disc_bin, str(src)) == 3
+    (src / "A.BIN").write_bytes(_data(9, 10 * 2048))
+    with open(disc_bin, "rb") as f:
+        root_dir = iso.read_file(f, ROOT_LBA, 2048)
+    with open(disc_bin, "r+b") as f:
+        f.seek(0, 2)
+        decoy = (f.tell() // SEC + 3) * SEC + 24
+        f.write(_sector(b"") * 4)
+        f.seek(decoy)
+        f.write(root_dir)
+    with open(src / "layout.json", "w") as jf:
+        json.dump({"A.BIN": [A_LBA, 2048, None, decoy]}, jf)
+    packed = str(tmp_path / "packed.bin")
+    assert iso.pack(disc_bin, str(src), packed) == 1
+    entries = {e[0]: e for e in iso.listing(packed)}
+    assert entries["A.BIN"][2] == 10 * 2048
+    with open(packed, "rb") as f:
+        walked = iso.read_file(f, ROOT_LBA, 2048)
+        stale = iso.read_file(f, decoy // SEC, 2048)
+    assert struct.unpack("<I", walked[2:6])[0] == entries["A.BIN"][1]
+    assert struct.unpack("<I", stale[2:6])[0] == A_LBA
+    # the size patch landed on the walked record; the duplicate kept the old one
+    assert struct.unpack("<I", walked[10:14])[0] == 10 * 2048
+    assert struct.unpack("<I", stale[10:14])[0] == 2048
 
 def test_edc_repairs_damaged_sector_codes(tmp_path):
     disc_bin = _image(str(tmp_path / "disc.bin"))

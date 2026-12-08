@@ -59,7 +59,9 @@ def read_extent(f: BinaryIO, lba: int, nbytes: int) -> bytes:
 
 def listing(path: str) -> list[tuple[str, int, int, int]]:
     """-> list of (path, lba, size, recoff); recoff = byte offset of the dir
-    record, so pack can update extents/sizes in place. Dirs have size 0.
+    record, so pack can update extents/sizes in place. Dirs carry their
+    extent size and record offset too: pack needs them to know which runs
+    are occupied.
 
     Raises:
         ValueError: if `path` has no ISO9660 PVD at LBA 16.
@@ -102,7 +104,14 @@ def listing(path: str) -> list[tuple[str, int, int, int]]:
                 )
                 p = f"{prefix}/{name}" if prefix else name
                 if flags & 2:
-                    out.append((p + "/", flba, 0, 0))
+                    out.append(
+                        (
+                            p + "/",
+                            flba,
+                            fsize,
+                            (lba + pos // 2048) * SEC + DATA_OFF + pos % 2048,
+                        )
+                    )
                     walk(flba, fsize, p)
                 else:
                     out.append(
@@ -224,15 +233,33 @@ def read_file(f: BinaryIO, lba: int, size: int) -> bytes:
     return data
 
 
+def _stamp_header(sec: bytearray, lba: int) -> None:
+    """Sectors created past the old image end carry no header at all; the
+    master's are sync + the BCD MSF of lba+150 (Red Book offset). A zero
+    header is what made every tail-placed member stall before its load
+    (QA v00/v21/v25/v26), so appended space never ships without one."""
+    if sec[0] == 0x00 and sec[1] == 0xFF:
+        return
+    m, rem = divmod(lba + 150, 4500)
+    s, fr = divmod(rem, 75)
+    bcd = lambda v: ((v // 10) << 4) | (v % 10)
+    sec[0:2] = b"\x00\xff"
+    sec[12:16] = bytes([0x00, bcd(m), bcd(s), bcd(fr)])
+    if sec[16] == 0:  # mode/submode bytes the master fills per region
+        sec[16:24] = bytes([0x02, 0, 0, 8, 0, 0, 0, 8])
+
+
 def write_file(f: BinaryIO, lba: int, data: bytes) -> None:
     """Write `data` over MODE2 sectors from `lba`, zero-padding the last, and
     recompute each touched sector's EDC/ECC (the retail masters carry valid
-    codes; upstream patches left stale ones, which breaks strict loaders)."""
+    codes; upstream patches left stale ones, which breaks strict loaders).
+    Sectors with no header of their own get one stamped (see _stamp_header)."""
     for i in range(0, len(data), 2048):
         off = (lba + i // 2048) * SEC
         f.seek(off)
         sec = bytearray(f.read(SEC).ljust(SEC, b"\x00"))
         sec[DATA_OFF : DATA_OFF + 2048] = data[i : i + 2048].ljust(2048, b"\x00")
+        _stamp_header(sec, lba + i // 2048)
         fixup_sector(sec)
         f.seek(off)
         f.write(sec)
@@ -376,26 +403,110 @@ def yamada_sync(outpath: str, base_binpath: str) -> int:
 
 def pack(binpath: str, srcdir: str, outpath: str, pin: bool = True) -> int:
     """Copy `binpath` to `outpath`, rewrite every file changed under `srcdir`
-    into its own slot (extending into the gap before the next file) or into
-    free space past the last file when that gap is too small, patching the dir
-    record's extent/size, the volume header and INIT/YAMADA.BIN's (lba, size)
-    pairs to match; -> rewritten count.
-    `pin=False` allows relocating files that `MINT/MOVIE_ID.BIN` pins to a
-    fixed LBA, which the game would then read at the wrong address.
-
+    into its own slot (extending into the gap before the next file), into the
+    first free run that holds no file and no directory extent, or into fresh
+    space past the last file as a last resort; patching the dir record's
+    extent/size, the volume header and INIT/YAMADA.BIN's (lba, size) pairs to
+    match; -> rewritten count. A run that holds a directory extent is not
+    free: when nothing clean fits, the blocking extent is moved past the last
+    file (records and parent record repointed) and the run becomes available.
+    Members INIT/YAMADA.BIN lists must not land past the last file (QA v21:
+    the engine loads them at the pair's LBA); directory-resolved members
+    tail-load fine (v1.4.0 playtest).
     Raises:
-        ValueError: if a file that must be relocated is pinned at its LBA.
+        ValueError: if a file that must be relocated is pinned at its LBA, or
+        no free run fits it and no dir extent yields one, or it is a member
+        INIT/YAMADA.BIN resolves by absolute LBA (the tail is not an option
+        for those).
     """
     shutil.copyfile(binpath, outpath)
     with open(os.path.join(srcdir, "layout.json")) as jf:
         slots = json.load(jf)
     order = sorted(slots.items(), key=lambda kv: kv[1][0])
-    cursor = max(lb + (s + 2047) // 2048 for _, (lb, s, *_) in order) + 1
+    ent = listing(binpath)
+    dirs = [(p, lb, s, r) for p, lb, s, r in ent if p.endswith("/")]
+    # SAC-style images carry stale duplicate dir sectors off the walk (ffvii-shinra
+    # disc 1: a mid-disc copy the layout recorded, live tree at the disc tail);
+    # only the offsets the PVD-rooted walk reaches are the ones the game reads.
+    live = {p: r for p, _, _, r in ent}
+    occ = [(lb, lb + (s + 2047) // 2048) for _, (lb, s, *_) in order]
+    occ += [(lb, lb + (s + 2047) // 2048) for _, lb, s, _ in dirs]
+    occ.sort()
+    cursor = occ[-1][1] + 1  # one sector past the last file, as before
+    # Members INIT/YAMADA.BIN lists are resolved by absolute LBA at runtime: one
+    # placed past the last file loads dead (QA v21), so those must stay placeable
+    # mid-disc; directory-resolved members tail-load fine (v1.4.0 playtest).
+    yams = [r for r in ent if r[0].upper() == "INIT/YAMADA.BIN"]
+    yama_paths: set[str] = set()
+    if yams:
+        with open(binpath, "rb") as yf:
+            ydata = read_file(yf, yams[0][1], yams[0][2])
+        if ydata and len(ydata) % 8 == 0:
+            vals = struct.unpack(f"<{len(ydata) // 4}I", ydata)
+            by_pair = {(lb, s): p for p, lb, s, _ in ent if s}
+            yama_paths = {
+                by_pair[pair]
+                for k in range(0, len(vals) - 1, 2)
+                for pair in ((vals[k], vals[k + 1]),)
+                if pair in by_pair
+            }
+
+    def gaps_of(spans: list[tuple[int, int]]) -> list[list[int]]:
+        out, prev_end = [], 0
+        for i, (a, b) in enumerate(spans):  # the head run holds PVD and dir records
+            if i and a > prev_end:
+                out.append([prev_end, a])
+            prev_end = max(prev_end, b)
+        return out
+
+    def slot_room(a: int, b: int, own: tuple[int, int] | None = None) -> int:
+        """Largest free run inside [a, b): a directory extent sitting in a
+        file's slot makes that slot unsafe to grow into (QA 2026-12-07).
+        `own` is the file's own old extent: the rewrite starts over it, so it
+        is not an obstacle - counting it sent every same-size rewrite through
+        the relocate path, where it evicted dir extents and starved the big
+        yamada members (disc 1: WINDOW ate 7 of FIELD/'s 71-sector run)."""
+        cur, best = a, 0
+        for s, e in sorted(
+            x for x in occ if x[0] < b and x[1] > a and x != own
+        ):
+            best, cur = max(best, s - cur), max(cur, e)
+        return max(best, b - cur)
+
+    gaps = gaps_of(occ)
+    evicted: set[int] = set()
+    off_remap: dict[int, int] = {}  # record offset -> copy in a moved extent
     changed = 0
     movie_lbas = _pinned(srcdir) if pin else set()
     maxend = 0
     with open(outpath, "r+b") as f:
+
+        def evict(i: int) -> None:
+            """Move one dir extent past the last file and repoint its record."""
+            nonlocal cursor, gaps, maxend
+            dp, da, ds, dr = dirs[i]
+            span = (ds + 2047) // 2048
+            write_file(f, cursor, read_file(f, da, ds))
+            f.seek(dr + 2)
+            f.write(struct.pack("<I", cursor))
+            f.seek(dr + 6)
+            f.write(struct.pack(">I", cursor))
+            _fixup_span(f, dr + 2, 8)
+            occ.remove((da, da + span))
+            cursor = max(cursor, occ[-1][1])  # gap placements can end past it
+            occ.append((cursor, cursor + span))
+            occ.sort()
+            dirs[i] = (dp, cursor, ds, dr)
+            lo, hi = da * SEC, (da + span) * SEC
+            for _, _, _, r2 in ent:  # records inside the moved extent: the walk
+                if lo <= r2 < hi:    # now reads the copy, not the original
+                    off_remap[r2] = r2 - lo + cursor * SEC
+            cursor += span
+            maxend = max(maxend, cursor)
+            gaps = gaps_of(occ)
+            evicted.add(dr)
         for p, (lba, size, nxt, recoff) in order:
+            recoff = off_remap.get(live.get(p, recoff), live.get(p, recoff))
             src = os.path.join(srcdir, p)
             if not os.path.exists(src):
                 continue
@@ -406,12 +517,60 @@ def pack(binpath: str, srcdir: str, outpath: str, pin: bool = True) -> int:
             nsec = (len(data) + 2047) // 2048
             # last file (nxt None) is capped by cursor: growing it past the
             # original max end would overwrite files relocated there
-            if nsec > (nxt if nxt is not None else cursor) - lba:  # no room: relocate
+            bound = nxt if nxt is not None else max(cursor, occ[-1][1])
+            own = (lba, lba + (size + 2047) // 2048)
+            if nsec > slot_room(lba, bound, own):
                 if lba in movie_lbas:
                     raise ValueError(
                         f"{p}: MOVIE_ID.BIN pins LBA {lba}; cannot relocate"
                     )
-                lba, cursor = cursor, cursor + nsec
+                # a dir extent sitting in the slot is what blocks in-place growth
+                for i, (dp, da, ds, dr) in enumerate(dirs):
+                    if (
+                        dr not in evicted
+                        and dr != recoff  # the file's own extent is rewritten, not moved
+                        and lba <= da
+                        and da + (ds + 2047) // 2048 <= bound
+                    ):
+                        evict(i)
+                if nsec > slot_room(lba, bound, own):
+                    spot = next(
+                        (g for g in gaps if g[1] - g[0] >= nsec), None
+                    )
+                    while spot is None:
+                        moved = False
+                        for i in sorted(
+                            (i for i, d in enumerate(dirs) if d[3] not in evicted and d[3] != recoff),
+                            key=lambda i: -dirs[i][2],
+                        ):
+                            da, ds = dirs[i][1], dirs[i][2]
+                            span = (ds + 2047) // 2048
+                            trial = [x for x in occ if x != (da, da + span)]
+                            if not any(g[1] - g[0] >= nsec for g in gaps_of(trial)):
+                                continue  # moving this extent frees nothing that fits
+                            evict(i)
+                            spot = next(
+                                (g for g in gaps if g[1] - g[0] >= nsec), None
+                            )
+                            moved = True
+                            break
+                        if not moved:
+                            if p in yama_paths:
+                                raise ValueError(
+                                    f"{p}: needs {nsec} contiguous sectors; no free run "
+                                    f"fits and no dir extent yields one"
+                                )
+                            # tail last resort: directory-resolved members load
+                            # fine there (v1.4.0 playtest); yamada-resolved ones
+                            # never do (QA v21)
+                            lba = max(cursor, occ[-1][1])
+                            cursor = lba + nsec
+                            break
+                    if spot is not None:
+                        lba = spot[0]
+                occ.append((lba, lba + nsec))  # reserve the space taken: later
+                occ.sort()                     # members must not pick it as free
+                gaps = gaps_of(occ)
                 f.seek(recoff + 2)
                 f.write(struct.pack("<I", lba))
                 f.seek(recoff + 6)
