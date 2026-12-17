@@ -8,12 +8,14 @@ usage:
   python3 -m psxkit apply   <patch> <base.bin> [<out.bin>]
   python3 -m psxkit manifest <manifest.json> <file>...
   python3 -m psxkit check   <dir> <manifest.json>
+  python3 -m psxkit cave find   <image> [--min N] [--base A] [--endian E]
+  python3 -m psxkit cave check <image> --start A --size N [--base A] [--endian E]
 """
 
 import argparse
 import sys
 
-from psxkit import iso, patches
+from psxkit import cave, iso, patches
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -43,6 +45,17 @@ def main(argv: list[str] | None = None) -> int:
     check = sub.add_parser("check")
     check.add_argument("directory")
     check.add_argument("manifest")
+    cave_p = sub.add_parser("cave")
+    cave_sub = cave_p.add_subparsers(dest="cave_cmd", required=True)
+    cave_p.add_argument("--endian", choices=["big", "little"], default="big")
+    cave_p.add_argument("--base", type=lambda s: int(s, 0), default=0)
+    cave_find = cave_sub.add_parser("find")
+    cave_find.add_argument("image")
+    cave_find.add_argument("--min", type=lambda s: int(s, 0), default=32)
+    cave_check = cave_sub.add_parser("check")
+    cave_check.add_argument("image")
+    cave_check.add_argument("--start", type=lambda s: int(s, 0), required=True)
+    cave_check.add_argument("--size", type=lambda s: int(s, 0), required=True)
     args = p.parse_args(argv)
 
     if args.cmd == "list":
@@ -69,6 +82,21 @@ def main(argv: list[str] | None = None) -> int:
         for name in bad:
             print(f"MISMATCH {name}")
         return 1 if bad else 0
+    elif args.cmd == "cave":
+        with open(args.image, "rb") as handle:
+            image = handle.read()
+        if args.cave_cmd == "find":
+            for addr, length in cave.find_zero_runs(image, args.min, base=args.base):
+                print(f"{addr:#010x} {length}")
+            return 0
+        report = cave.validate(
+            image, args.start, args.size, base=args.base, endian=args.endian
+        )
+        print(f"span {report.start:#010x}+{report.size} all_zero={report.all_zero}")
+        for ref in report.references:
+            ctx = " ".join(f"{word:#010x}" for word in ref.context)
+            print(f"{ref.kind} {ref.addr:#010x} -> {ref.target:#010x} ctx={ctx}")
+        return 0 if report.ok else 1
     return 0
 
 
