@@ -15,10 +15,12 @@ module shares three pieces:
   file, one entry per module image, so the record of where each claimed
   function lives outlives a single build and the next patch can check it.
 
-Images are ``bytes``. Instruction words in file images (the EXE, module
-containers) are big-endian MIPS; a guest RAM dump taken from PCSX-Redux
-stores words little-endian in address order (its fetch convention), so pass
-``endian`` to match the image being scanned.
+Images are ``bytes``; pass ``endian`` to match the image being scanned.
+This repo's module/EXE file images - and PCSX-Redux guest RAM dumps, which
+re-serialize every word little-endian - are little-endian per word, so the
+big-endian default silently misses their references (2026-12-17: two live
+``jal`` targets decoded to noise under ``big``, waving an invalid cave
+through). The default suits untouched big-endian PS1 images elsewhere.
 
 Scope limits, both covered empirically by a watch probe rather than this
 census: a reference built through a pointer held in a register (the census
@@ -170,8 +172,9 @@ def census(
         lo: first address of the range.
         hi: one past the last address of the range.
         base: guest address of ``image[0]``.
-        endian: word order of the image; ``big`` for file images, ``little``
-            for PCSX-Redux RAM dumps.
+        endian: word order of the image; ``little`` for this repo's file
+            images and PCSX-Redux RAM dumps, ``big`` (the default) for
+            untouched big-endian PS1 images.
 
     Returns:
         Hits in image order.
