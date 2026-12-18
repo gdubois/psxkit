@@ -29,6 +29,19 @@ python3 -m psxkit apply patch.bps base.bin out.bin
 python3 -m psxkit check base.bin manifest.json
 ```
 
+## Verifying a patched build (QA)
+
+Two PS1 emulator backends, each with its own reliability reference in `docs/`:
+
+- `docs/emulator-qa.md` - PCSX-Redux (the `translate-retro-game` skill's
+  `emu.py`): booting a build headless, injecting input, screenshots, RAM
+  read/dump, savestates, breakpoints, the failure taxonomy, and the traps
+  (the LuaJIT 32-bit-signed word-read overflow included) that have produced
+  wrong conclusions.
+- `docs/duckstation-qa.md` - DuckStation-Qt, the ship target: GDB-remote RAM
+  access, state-resume episode driving, input injection, and the measured
+  walls (per-session pad flakiness, dead watchpoints under dynarec).
+
 ## Install
 
 Python 3.10+, no third-party dependencies (7z/zip inputs and `xdelta3` deltas are read through
