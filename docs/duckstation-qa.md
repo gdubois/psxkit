@@ -19,6 +19,7 @@ Every claim below marked **proven** was observed in the ffvii-shinra QA runs
 | Capability | Reliable? | Mechanism |
 |---|---|---|
 | Headless boot | **no headless mode** | GUI-only Qt window; parked offscreen and kept foreground (`dsinput.offscreen`) |
+| Drive from code (QA fork) | **yes** | MCP server (Streamable HTTP): taps, speed, RAM read, screenshots - no per-session flakiness (**proven** 2026-12-18) |
 | Inject controller input | **yes — but flaky per session** | PostMessageW keys; a pad-alive probe gates every run |
 | See the screen | **yes** | F10 screenshot + pixel probes (`dsscreen.py`) |
 | Read RAM, any address | **yes** | GDB-remote `m` packet (`dsgdb.py`) |
@@ -40,9 +41,14 @@ Qt hotkeys keep firing. Watchpoints are a dead end — poll words.**
   no injected shape there — **proven**; DS honors the START skip),
   scratchpad/IRAM reads (no PCSX Lua API; the GDB server reads any address),
   or when the proof must happen on the ship target itself.
-- Cold boot on DS is impractical — the opening movie presents at 14.95 fps on
-  retail and patched builds alike, ~15 minutes boot-to-battle (**proven**,
-  2026-12-18). Enter through a save state instead.
+- Cold boot on DS at native speed is impractical - the opening movie presents
+  at 14.95 fps on retail and patched builds alike, ~15 minutes boot-to-battle
+  (**proven**, 2026-12-18). The QA fork's MCP `set_speed` lever collapses the
+  cold path to 150 s (**proven**, 2026-12-18, `dsmcp.py`); the save-state
+  entry stays the episode-QA path. (`dsepisode` carries a fast-forward lever
+  for the movie - the TAB hotkey via `ff()`, `--no-ff` to disable - but its
+  latch is unconfirmed on a live run, so the state path stays the reliable
+  entry.)
 
 ## Setup (one time)
 
@@ -66,8 +72,10 @@ Qt hotkeys keep firing. Watchpoints are a dead end — poll words.**
   before any driver run, and verify by `savestates/` mtimes. Shared captures
   live in the repo's `save_states/` (gitignored), e.g.
   `limit available.sav` (mid-battle, LIMIT ready).
-- The drivers assume DuckStation is already running with the disc loaded;
-  nothing here launches the emulator.
+- The drivers assume DuckStation is already running with the disc loaded.
+  `dslaunch.py` starts it for you: spawn with a disc or a save state, check
+  the three gates above first, then block until the GDB port accepts a
+  connection (a bare TCP connect, so the driver owns all emulation state).
 
 ## The components
 
@@ -75,11 +83,13 @@ All in the consumer repo's `tools/qa/` (ffvii-shinra):
 
 | File | Role |
 |---|---|
+| `dslaunch.py` | Launch DS from code: spawn with a disc or save state, verify the settings gates, block until the GDB port is reachable |
 | `dsgdb.py` | Minimal GNU remote-serial-protocol client: `m`/`M` read/write, `Z2`/`z2` watchpoints, `g` registers, hit loop |
 | `dsinput.py` | Key injection (PostMessageW), mouse (SendInput), window find/foreground/offscreen parking |
 | `dsscreen.py` | F10 screenshots read back as state: title-menu hand, battle-menu hand, scene class |
 | `dsroute.py` | Wall-clock route player, same `<frames> <key>` format as the PCSX harness |
 | `dsepisode.py` | The episode driver: prologue → bar pokes → command-menu recipe → clock sampling |
+| `dsmcp.py` | MCP transport client + the cold boot-to-battle driver (reset, credits skip, menu gate, New Game confirm, intro speed-up, route cycle) over the fork's MCP server |
 | `dsrestore.py` | Load a save state; verdict frozen vs live (clock word + pixel diff) |
 | `dsprobe.py` | Step-verified input-liveness probe for a session |
 | `dsmenu.py` | Title-menu drive to a New Game launch, screenshot-verified |
@@ -88,6 +98,32 @@ All in the consumer repo's `tools/qa/` (ffvii-shinra):
 | `dswin.ps1` | PowerShell `PrintWindow` capture (F10 alternative) |
 
 ## Capabilities
+
+### MCP server (QA fork) — the reliable control plane
+
+The QA fork ships an MCP server (Streamable HTTP on 127.0.0.1:2346) exposing
+reset, set_speed, press_button, read_memory, write_memory, take_screenshot and
+friends. `dsmcp.py` is the client plus the cold driver. Transport facts, all
+measured 2026-12-18: `initialize` returns the session id in the
+`MCP-Session-Id` response header and every later call must carry it; sessions
+expire between runs, so a client re-initializes per run; `take_screenshot`
+rejects relative paths with a non-JSON error body (resolve paths
+client-side); each reply is JSON-RPC whose `content[0].text` is itself JSON.
+
+Reliability: every `press_button`, `set_speed`, `read_memory` and
+`take_screenshot` call landed across four cold driver runs the same day. The
+per-session dead-pad flakiness above is specific to PostMessageW injection,
+not to DuckStation input itself.
+
+The cold sequence it drives, with the proven gate chain: reset, START-spam
+the credits until the title menu is on screen (hand glyph **and** the sword
+blade band - the boot logo's white glyphs false-positive the hand bands
+alone), self-correcting New Game confirm (the menu ignores input while
+fading in, so each iteration re-reads the hand and re-presses Up while it
+rests on Continue; a stray Continue confirm lands on the save-select screen,
+scene 'slot', and Start backs out), intro at 6x for 35 s, then the route
+cycle until the battle word reads 2. Proven cold run: menu 12.4 s, confirm
+15.3 s, battle at route cycle 3, 150 s total wall.
 
 ### Input — works, gated
 
@@ -106,9 +142,12 @@ sessions): a session whose injected keys never land reads a `0x0` pad word
 for its whole life while F1-F4 hotkeys still fire, so saves and loads work
 while every pad tap is void — one run aborted with a misleading "title menu
 never came up". The gate: `dsepisode.pad_alive` holds Up, reads the game's
-pad word, and fails fast after three probes instead of tapping into the
-void. A ~60 s settle before the first tap showed a live pad word where an
-early first tap left the session dead for its life.
+pad word, and retries until a deadline instead of giving up on the first
+read: the word stays `0x0` until the game is past boot and reading port 1,
+so a merely-booting session must not be called dead. It returns the instant
+the word goes live; only a genuinely dead session runs out the clock. A
+~60 s settle before the first tap showed a live pad word where an early
+first tap left the session dead for its life.
 
 ### Screen — F10 plus pixel probes
 
@@ -235,8 +274,32 @@ battle-mode word flips — movie-safe and field-safe at once.
 14. **Credits input is backend-specific**: DS honors the START skip,
     PCSX-Redux honors no injected shape there — never build a clean-boot
     capture chain on PCSX-Redux.
+15. **The boot logo false-positives the title-hand gate**: its white glyphs
+    score inside the hand bands at ~10 s. Gate the menu on the hand glyph
+    plus the sword-blade band (`dsscreen.menu_sword`).
+16. **The title menu ignores input while fading in**: the first tap after the
+    menu gate lands on nothing. Re-read the hand each iteration and re-tap.
+17. **A stray Continue confirm lands on the save-select screen** (scene
+    'slot', empty slots): Start backs out; treat scene 'slot' as "not the
+    menu gone" in any menu-exit gate.
+18. **MCP `take_screenshot` rejects relative paths** with a non-JSON error
+    body, and **MCP sessions expire between runs**: resolve paths
+    client-side and re-initialize per run.
 
 ## A pinned reliable invocation
+
+The cold boot-to-battle path (MCP control plane, proven 2026-12-18):
+
+```
+# prerequisites: the QA fork running with the disc loaded (its MCP server
+# on 127.0.0.1:2346; the client re-initializes the session itself).
+python3 -X utf8 tools/qa/dsmcp.py --shots work/qa_mcp
+```
+
+Success criteria: the log's `menu up` line (hand + blade gate), and a timings
+dict with `battle` 1.0 and `total` around 150-200 s. `battle` 0.0 with a
+non-zero `total` means a gate failed: the shots dir carries the frame the
+last gate saw.
 
 The state-resume episode path (the DS entry point that works):
 
