@@ -52,8 +52,12 @@ Qt hotkeys keep firing. Watchpoints are a dead end — poll words.**
 
 ## Setup (one time)
 
-- **Binary:** `tools/duckstation/duckstation-qt-x64-ReleaseLTCG.exe` —
-  project-local Qt6 build, gitignored like the disc images.
+- **Binary:** `tools/duckstation-mcp/duckstation-qt-x64-ReleaseLTCG.exe` —
+  project-local QA fork (ships the MCP server), gitignored like the disc images.
+  `tools/duckstation/` holds the official build, whose auto-updater overwrites that tree in
+  place (2026-12-19): `dslaunch.py` boots only the fork tree, readiness is the spawned pid
+  owning the GDB port, and `[Logging] AutoUpdaterDialog = false` in the shared settings.ini
+  keeps the update popup away.
 - **Config:** `settings.ini` in DuckStation's data dir
   (`~/Documents/DuckStation/` in this project's runs; `screenshots/` and
   `savestates/` are siblings). Three gates, all required:
