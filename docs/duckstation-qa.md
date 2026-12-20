@@ -325,3 +325,17 @@ python3 -X utf8 tools/qa/dsrestore.py --out work/ds_restore --seconds 30
 ```
 
 Prints `frozen` or `live` from the clock word plus a pixel diff.
+## Loading a user save card (2026-12-20)
+
+- Install the `.mcr` as the DuckStation memcard: copy to `memcards/FF7-Shinra.mcd` (the game's
+  memory-card path inside the DS user directory); Continue then becomes live on the title.
+- Continue opens TWO slot screens with no fade between: a mini panel (full-width blue top bar with
+  white text) and the full "Please select a save file" screen. The full screen's mid-frame is flat
+  panel blue (16,16,166) - a scene classifier that only reads the top band sees it as dark and
+  stalls. `tools/qa/dssummon.load_save` treats it as a sequence: slot-class tap, then 'other'
+  straight after a slot tap is the full screen (tap, cap 2), 'other' after the load fade is the
+  field.
+- Open wall (measured 2026-12-20): field movement input does not move the party from the loaded
+  spawn while menu-level taps land in the same session - MCP-only direction holds give
+  pixel-identical frames and pad word `0x80062D78` reads 0x0000 during holds. See ffwd-re-findings
+  Session 29 before building anything on field walking.
