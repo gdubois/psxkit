@@ -80,6 +80,17 @@ Qt hotkeys keep firing. Watchpoints are a dead end — poll words.**
   `dslaunch.py` starts it for you: spawn with a disc or a save state, check
   the three gates above first, then block until the GDB port accepts a
   connection (a bare TCP connect, so the driver owns all emulation state).
+- **Never on the user's desktop (user ruling 2026-12-19, re-asserted
+  2026-12-21):** `launch()` parks the window offscreen at (-32000, -32000)
+  via `park_window()` before returning — the window flashes for ~1 s
+  between GUI creation and GDB readiness, then is gone. Do not launch DS
+  by hand or from any path that skips `launch()`, and never minimize:
+  a minimized window takes Qt hotkeys (F1-F12) but drops pad keys
+  (verified 2026-12-17), so the game looks alive while every tap is void.
+  Parking keeps the window restored and `PauseOnFocusLoss = false` keeps
+  it running; the MCP and GDB paths never need it on-screen. If a window
+  ever appears, park it immediately with
+  `dsinput.offscreen(dsinput.find_hwnd(), activate=False)`.
 
 ## The components
 
@@ -221,6 +232,23 @@ Two measured caveats:
 clock word stays flat AND consecutive screenshots are pixel-identical
 (frames alone can lie — a battle idle frame repeats; the clock alone can lie
 — a cutscene hold freezes it legitimately for moments).
+
+**State version ceiling (measured 2026-12-22):** the shipped fork exe
+(`tools/duckstation-mcp/duckstation-qt-x64-ReleaseLTCG.exe`, built
+2026-09-23) tops out at save-state version 87 and rejects newer
+states ("Save state is incompatible: maximum version is 87 but state
+is version 109" in `duckstation.log`). Two lies hide the rejection:
+`-statefile` at startup leaves the system never-started (MCP binds,
+`read_memory` answers "System not running"), and MCP `load_state`
+returns `{'status': 'loaded'}` while MODE stays 0x0000 forever.
+Gate every restore on MODE settling nonzero (`probe_slot_cast.py`),
+never on the API reply. The fork source in `work/ds-mcp-src` was
+ported to upstream master (SAVE_STATE_VERSION 109, commit
+`3ea7b035f`) but `src/core/mcp_server.cpp` does not compile against
+the new controller API (79 errors) — a rebuild is blocked on that
+port. Capture QA states with the shipped fork exe, not the user's
+DuckStation 1.4; a state saved by 1.4 cannot be loaded by the
+harness.
 
 `parse_duckstate.py` reads a state offline — container magic `DUCC`
 (`0x43435544` LE), version, title/serial, 14 header u32s at `0xA8`, then a
